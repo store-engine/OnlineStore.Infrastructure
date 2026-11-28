@@ -1,0 +1,373 @@
+{{- range $serviceName, $serviceConfig := .Values.services }}
+{{- if $serviceConfig.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $serviceConfig.name }}-deployment
+  namespace: {{ $.Values.namespace.name }}
+  labels:
+    {{- include "onlinestore.labels" $ | nindent 4 }}
+    app: {{ $serviceConfig.name }}
+spec:
+  replicas: {{ $serviceConfig.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ $serviceConfig.name }}
+  template:
+    metadata:
+      labels:
+        app: {{ $serviceConfig.name }}
+        {{- include "onlinestore.selectorLabels" $ | nindent 8 }}
+    spec:
+      {{- with $.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "onlinestore.serviceAccountName" $ }}
+      securityContext:
+        {{- toYaml $.Values.security.podSecurityContext | nindent 8 }}
+      {{- if and $serviceConfig.ports.https (or (eq $serviceName "productService") (eq $serviceName "managerService")) }}
+      initContainers:
+      - name: cert-generator
+        image: mcr.microsoft.com/dotnet/sdk:8.0
+        command: ["/bin/sh"]
+        args: 
+        - -c
+        - |
+          dotnet dev-certs https -ep /https/aspnetapp.pfx -p password --trust
+          chmod 644 /https/aspnetapp.pfx
+        volumeMounts:
+        - name: https-cert
+          mountPath: /https
+      volumes:
+      - name: https-cert
+        emptyDir: {}
+      {{- end }}
+      containers:
+      - name: {{ $serviceConfig.name }}
+        {{- if eq $serviceConfig.name "ui-service" }}
+        securityContext:
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: false
+          runAsNonRoot: false
+          runAsUser: 0
+        {{- else }}
+        securityContext:
+          {{- toYaml $.Values.security.securityContext | nindent 10 }}
+        {{- end }}
+        image: "{{ include "onlinestore.imageRepository" (dict "Values" $.Values "repository" $serviceConfig.image.repository) }}:{{ if $serviceConfig.image.tag }}{{ $serviceConfig.image.tag }}{{ else }}{{ if $.Values.imageTags }}{{ index $.Values.imageTags $serviceName | required (printf "imageTags.%s is required. Please provide image-tags.yaml file or set the tag explicitly." $serviceName) }}{{ else }}{{ required "imageTags section is missing. Please provide image-tags.yaml file with -f image-tags.yaml" "" }}{{ end }}{{ end }}"
+        imagePullPolicy: {{ $.Values.image.pullPolicy }}
+        ports:
+        - name: http
+          containerPort: {{ $serviceConfig.ports.http }}
+          protocol: TCP
+        {{- if $serviceConfig.ports.https }}
+        - name: https
+          containerPort: {{ $serviceConfig.ports.https }}
+          protocol: TCP
+        {{- end }}
+        env:
+        - name: ASPNETCORE_ENVIRONMENT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ASPNETCORE_ENVIRONMENT
+        - name: ASPNETCORE_URLS
+          {{- if and $serviceConfig.ports.https (or (eq $serviceName "productService") (eq $serviceName "managerService")) }}
+          value: "http://+:{{ $serviceConfig.ports.http }};https://+:{{ $serviceConfig.ports.https }}"
+          {{- else }}
+          value: "http://+:{{ $serviceConfig.ports.http }}"
+          {{- end }}
+        {{- if ne $serviceName "uiService" }}
+        - name: CORS_ORIGINS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: CORS_ORIGINS
+        {{- end }}
+        {{- if eq $serviceName "authService" }}
+        - name: CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-secrets
+              key: CONNECTION_STRING
+        - name: APP_ADDRESS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: APP_ADDRESS
+        - name: KAFKA_BROKERS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: KAFKA_BROKERS
+        {{- else if eq $serviceName "productService" }}
+        - name: CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-secrets
+              key: CONNECTION_STRING_PRODUCT
+        - name: MNG_GRPC_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: MNG_GRPC_URL
+        - name: RedisConnection
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-secrets
+              key: REDIS_CONNECTION
+        - name: KAFKA_BROKERS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: KAFKA_BROKERS
+        - name: SCHEMA_REGISTRY_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: SCHEMA_REGISTRY_URL
+        - name: ASPNETCORE_HTTP_PROTOCOLS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ASPNETCORE_HTTP_PROTOCOLS
+        - name: ASPNETCORE_KESTREL_ENDPOINTS_HTTP_PROTOCOLS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ASPNETCORE_KESTREL_ENDPOINTS_HTTP_PROTOCOLS
+        # Service-specific Kestrel endpoint configuration for productService
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__HTTP__URL
+          value: "http://*:{{ $serviceConfig.ports.http }}"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__HTTP__PROTOCOLS
+          value: "Http1"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__URL
+          value: "https://*:{{ $serviceConfig.ports.https }}"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__PROTOCOLS
+          value: "Http2"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__PATH
+          value: "/https/aspnetapp.pfx"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__PASSWORD
+          value: "password"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__ALLOWINVALID
+          value: "true"
+        - name: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+        - name: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+        {{- else if eq $serviceName "managerService" }}
+        - name: CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-secrets
+              key: CONNECTION_STRING_MANAGER
+        - name: KAFKA_BROKERS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: KAFKA_BROKERS
+        - name: SCHEMA_REGISTRY_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: SCHEMA_REGISTRY_URL
+        - name: ASPNETCORE_HTTP_PROTOCOLS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ASPNETCORE_HTTP_PROTOCOLS
+        - name: ASPNETCORE_KESTREL_ENDPOINTS_HTTP_PROTOCOLS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ASPNETCORE_KESTREL_ENDPOINTS_HTTP_PROTOCOLS
+        # Service-specific Kestrel endpoint configuration for managerService  
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__HTTP__URL
+          value: "http://*:{{ $serviceConfig.ports.http }}"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__HTTP__PROTOCOLS
+          value: "Http1"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__URL
+          value: "https://*:{{ $serviceConfig.ports.https }}"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__PROTOCOLS
+          value: "Http2"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__PATH
+          value: "/https/aspnetapp.pfx"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__PASSWORD
+          value: "password"
+        - name: ASPNETCORE_KESTREL__ENDPOINTS__GRPC__CERTIFICATE__ALLOWINVALID
+          value: "true"
+        - name: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+        - name: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+        {{- else if eq $serviceName "orderService" }}
+        - name: CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-secrets
+              key: CONNECTION_STRING_ORDER
+        - name: KAFKA_BROKERS
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: KAFKA_BROKERS
+        - name: SCHEMA_REGISTRY_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: SCHEMA_REGISTRY_URL
+        - name: MNG_GRPC_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: MNG_GRPC_URL
+        - name: PRODUCT_GRPC_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: PRODUCT_GRPC_URL
+        # HTTP Client configuration for gRPC consumers
+        - name: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT
+        - name: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2
+        {{- else if eq $serviceName "gatewayService" }}
+        - name: AUTH_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: AUTH_SERVICE_URL
+        - name: PRODUCT_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: PRODUCT_SERVICE_URL
+        - name: MANAGER_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: MANAGER_SERVICE_URL
+        - name: ORDER_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: ORDER_SERVICE_URL
+        {{- end }}
+        {{- if eq $serviceName "uiService" }}
+        - name: NODE_ENV
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: NODE_ENV
+        - name: VITE_GATEWAY
+          valueFrom:
+            configMapKeyRef:
+              name: {{ include "onlinestore.fullname" $ }}-config
+              key: VITE_GATEWAY
+        {{- end }}
+        # Health checks commented out since applications don't implement /health endpoints
+        # livenessProbe:
+        #   {{- if eq $serviceName "uiService" }}
+        #   httpGet:
+        #     path: /
+        #     port: http
+        #   {{- else }}
+        #   httpGet:
+        #     path: /health
+        #     port: http
+        #   {{- end }}
+        #   initialDelaySeconds: 30
+        #   periodSeconds: 10
+        # readinessProbe:
+        #   {{- if eq $serviceName "uiService" }}
+        #   httpGet:
+        #     path: /
+        #     port: http
+        #   {{- else }}
+        #   httpGet:
+        #     path: /health/ready
+        #     port: http
+        #   {{- end }}
+        #   initialDelaySeconds: 5
+        #   periodSeconds: 5
+        {{- if and $serviceConfig.ports.https (or (eq $serviceName "productService") (eq $serviceName "managerService")) }}
+        volumeMounts:
+        - name: https-cert
+          mountPath: /https
+          readOnly: true
+        {{- end }}
+        resources:
+          {{- toYaml $serviceConfig.resources | nindent 10 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $serviceConfig.name }}
+  namespace: {{ $.Values.namespace.name }}
+  labels:
+    {{- include "onlinestore.serviceLabels" $ | nindent 4 }}
+    app: {{ $serviceConfig.name }}
+spec:
+  type: ClusterIP
+  ports:
+  - port: {{ $serviceConfig.ports.http }}
+    targetPort: http
+    protocol: TCP
+    name: http
+  {{- if $serviceConfig.ports.https }}
+  - port: {{ $serviceConfig.ports.https }}
+    targetPort: https
+    protocol: TCP
+    name: https
+  {{- end }}
+  selector:
+    app: {{ $serviceConfig.name }}
+{{- if $serviceConfig.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $serviceConfig.name }}-hpa
+  namespace: {{ $.Values.namespace.name }}
+  labels:
+    {{- include "onlinestore.labels" $ | nindent 4 }}
+    app: {{ $serviceConfig.name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $serviceConfig.name }}-deployment
+  minReplicas: {{ $serviceConfig.autoscaling.minReplicas }}
+  maxReplicas: {{ $serviceConfig.autoscaling.maxReplicas }}
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: {{ $serviceConfig.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,35 @@
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: auth-replication
+  namespace: onlinestore
+  labels:
+    strimzi.io/cluster: onlinestore-kafka
+spec:
+  partitions: 1
+  replicas: 1
+  topicName: auth.replication
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: shops-replication
+  namespace: onlinestore
+  labels:
+    strimzi.io/cluster: onlinestore-kafka
+spec:
+  partitions: 1
+  replicas: 1
+  topicName: shops.replication
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: users-replication
+  namespace: onlinestore
+  labels:
+    strimzi.io/cluster: onlinestore-kafka
+spec:
+  partitions: 1
+  replicas: 1
+  topicName: users.replication

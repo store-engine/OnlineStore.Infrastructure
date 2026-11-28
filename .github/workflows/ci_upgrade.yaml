@@ -1,0 +1,268 @@
+name: CI DEV Upgrade Helm
+
+on:
+  push:
+    branches: [ DEV ]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      
+      - name: Set up Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: 'latest'
+      
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'latest'
+      
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials --resource-group ${{ secrets.RESOURCE_GROUP }} --name dev-onlinestore-cluster
+
+      - name: Login to GHCR for private application images
+        env:
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          if [ -z "$GHCR_USERNAME" ] || [ -z "$GHCR_READ_TOKEN" ]; then
+            echo "GHCR_USERNAME and GHCR_READ_TOKEN are required." >&2
+            exit 1
+          fi
+          echo "$GHCR_READ_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+      - name: Build chart dependencies
+        working-directory: helm
+        run: |
+          helm repo add bitnami https://charts.bitnami.com/bitnami
+          helm repo update
+          helm dependency update
+
+      - name: Create/Update Docker Hub imagePullSecret in namespace (optional)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_PASSWORD" ]; then
+            echo "Docker Hub creds not set; proceeding without imagePullSecret (anonymous pulls)."
+            exit 0
+          fi
+          kubectl -n onlinestore create secret docker-registry dockerhub-cred \
+            --docker-server=https://index.docker.io/v1/ \
+            --docker-username="$DOCKERHUB_USERNAME" \
+            --docker-password="$DOCKERHUB_PASSWORD" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Compute Helm extra args (imagePullSecret) if Docker Hub creds exist
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_PASSWORD" ]; then
+            echo "HELM_EXTRA_ARGS=--set global.imagePullSecrets[0].name=dockerhub-cred" >> $GITHUB_ENV
+          else
+            echo "HELM_EXTRA_ARGS=" >> $GITHUB_ENV
+          fi
+
+      # Optional: Login to Docker Hub (if using Docker Hub OCI for charts)
+      # - name: Login to Docker Hub for OCI charts
+      #   if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_PASSWORD != '' }}
+      #   run: |
+      #     echo ${{ secrets.DOCKERHUB_PASSWORD }} | helm registry login registry-1.docker.io -u ${{ secrets.DOCKERHUB_USERNAME }} --password-stdin
+      
+      - name: Ensure namespace exists and is Active
+        run: |
+          set -e
+          if ! kubectl get namespace onlinestore >/dev/null 2>&1; then
+            echo "Creating namespace onlinestore"
+            kubectl create namespace onlinestore
+          fi
+          phase=$(kubectl get namespace onlinestore -o jsonpath='{.status.phase}')
+          if [ "$phase" = "Terminating" ]; then
+            echo "Namespace onlinestore is Terminating. Aborting to avoid destructive cleanup. Please clear remaining resources/finalizers manually (e.g., Strimzi KafkaTopic finalizers) before rerunning CI."
+            exit 1
+          fi
+          
+          # CRITICAL: Remove Helm ownership from namespace to prevent deletion during upgrades
+          echo "Removing Helm ownership labels/annotations from namespace..."
+          kubectl label namespace onlinestore app.kubernetes.io/managed-by- 2>/dev/null || true
+          kubectl annotate namespace onlinestore meta.helm.sh/release-name- 2>/dev/null || true
+          kubectl annotate namespace onlinestore meta.helm.sh/release-namespace- 2>/dev/null || true
+          
+          echo "Waiting for namespace to be Active..."
+          for i in $(seq 1 30); do
+            phase=$(kubectl get namespace onlinestore -o jsonpath='{.status.phase}')
+            if [ "$phase" = "Active" ]; then
+              echo "Namespace is Active and protected from Helm deletion"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Namespace is not Active. Current phase: $phase" >&2
+          exit 1
+
+      - name: Create or update GHCR Kubernetes pull secret
+        env:
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          kubectl -n onlinestore create secret docker-registry ghcr-secret \
+            --docker-server=ghcr.io \
+            --docker-username="$GHCR_USERNAME" \
+            --docker-password="$GHCR_READ_TOKEN" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # DO NOT add Helm ownership to namespace - prevents deletion during atomic rollback
+      # - name: Ensure namespace has Helm ownership metadata
+      #   run: |
+      #     kubectl label namespace onlinestore app.kubernetes.io/managed-by=Helm --overwrite
+      #     kubectl annotate namespace onlinestore meta.helm.sh/release-name=onlinestore --overwrite
+      #     kubectl annotate namespace onlinestore meta.helm.sh/release-namespace=onlinestore --overwrite
+      
+      - name: Deploy Strimzi Operator and Kafka (KRaft mode)
+        run: |
+          # Skip this step if Kafka cluster already exists (typical app upgrade scenario)
+          if kubectl get kafka onlinestore -n onlinestore >/dev/null 2>&1; then
+            echo "Kafka cluster onlinestore-kafka already deployed. Skipping Strimzi operator install/upgrade."
+            exit 0
+          fi
+          
+          echo "Kafka not found. Deploying Strimzi Operator 0.48.0..."
+          echo "Checking if Strimzi namespace exists..."
+          kubectl get namespace strimzi || kubectl create namespace strimzi
+          
+          helm repo add strimzi https://strimzi.io/charts || true
+          helm repo update
+          
+          # Check if operator already installed
+          if helm list -n strimzi | grep -q strimzi-kafka-operator; then
+            echo "Strimzi operator already installed, upgrading..."
+            helm upgrade strimzi-kafka-operator strimzi/strimzi-kafka-operator \
+              --version 0.48.0 \
+              --namespace strimzi \
+              --set watchNamespaces[0]=onlinestore \
+              --wait --timeout 5m
+          else
+            echo "Installing Strimzi operator fresh..."
+            helm install strimzi-kafka-operator strimzi/strimzi-kafka-operator \
+              --version 0.48.0 \
+              --namespace strimzi \
+              --set watchNamespaces[0]=onlinestore \
+              --wait --timeout 5m
+          fi
+          
+          echo "Applying Strimzi Kafka manifest..."
+          kubectl apply -f k8s/strimzi-kafka.yaml
+          echo "Waiting for Kafka cluster to be ready (max 5 minutes)..."
+          kubectl wait --for=condition=Ready kafka/onlinestore-kafka -n onlinestore --timeout=5m || echo "Kafka not ready yet, will check in upgrade"
+      
+      # Legacy ACR rollback:
+      # - name: "Preflight: render chart and verify ACR image availability"
+      #   working-directory: helm
+      #   run: |
+      #     set -e
+      #     az acr login --name onlinestorecr
+      #     IMAGES=$(helm template onlinestore . \
+      #       --namespace onlinestore \
+      #       -f image-tags.yaml \
+      #       -f values-stable-infra.yaml \
+      #       --set image.registry=onlinestorecr.azurecr.io \
+      #       --set namespace.create=false | grep 'image:' | awk '{print $2}' | tr -d '"' | sort -u)
+      #     for img in $IMAGES; do
+      #       if [[ "$img" == *"onlinestorecr.azurecr.io"* ]]; then
+      #         docker manifest inspect "$img" >/dev/null
+      #       fi
+      #     done
+
+      - name: "Preflight: render chart and verify GHCR image availability"
+        working-directory: helm
+        run: |
+          set -e
+          echo "Rendering chart to extract images..."
+          IMAGES=$(helm template onlinestore . \
+            --namespace onlinestore \
+            -f image-tags.yaml \
+            -f values-stable-infra.yaml \
+            --set image.registry=ghcr.io/store-engine \
+            --set namespace.create=false | grep 'image:' | awk '{print $2}' | tr -d '"' | sort -u)
+          if [ -z "$IMAGES" ]; then
+            echo "No images detected in rendered manifest; failing." >&2
+            exit 1
+          fi
+          echo "Images found:"; for i in $IMAGES; do echo "  $i"; done
+          
+          echo "Verifying GHCR application images only..."
+          missing=0
+          for img in $IMAGES; do
+            if [[ "$img" == "ghcr.io/store-engine/"* ]]; then
+              echo "Checking availability for $img"
+              if docker manifest inspect "$img" >/dev/null 2>&1; then
+                echo "OK: $img"
+              else
+                echo "MISSING: $img" >&2
+                missing=1
+              fi
+            else
+              echo "Skipping preflight check for $img (external registry)"
+            fi
+          done
+          if [ "$missing" -eq 1 ]; then
+            echo "One or more GHCR images are missing or unauthorized; aborting before helm upgrade." >&2
+            exit 1
+          fi
+          echo "All GHCR images verified successfully."
+
+      - name: Upgrade Helm Chart (with stable infra images)
+        working-directory: helm
+        run: |
+          helm upgrade --install onlinestore . \
+            --namespace onlinestore \
+            --set image.registry=ghcr.io/store-engine \
+            --set redis.image.tag=latest \
+            --set postgresql.image.tag=latest \
+            -f image-tags.yaml \
+            -f values-stable-infra.yaml \
+            --set namespace.create=false \
+            --wait --wait-for-jobs --atomic --debug \
+            --timeout 15m \
+            $HELM_EXTRA_ARGS
+
+      - name: "On failure: get namespace and pod diagnostics"
+        if: failure()
+        run: |
+          echo "=== Namespace details ==="
+          kubectl get ns onlinestore -o yaml || true
+          echo "=== Pods (wide) ==="
+          kubectl get pods -n onlinestore -o wide || true
+          echo "=== Recent events ==="
+          kubectl get events -n onlinestore --sort-by=.lastTimestamp | tail -n 200 || true
+          echo "=== Describe infra pods ==="
+          for p in $(kubectl get pods -n onlinestore -o name | grep -E 'postgresql|redis|kafka|zookeeper' || true); do
+            echo "--- $p ---"; kubectl describe -n onlinestore $p || true; done
+          echo "=== Kafka provisioning job logs (if any) ==="
+          if kubectl get job -n onlinestore | grep -q kafka-provisioning; then
+            kubectl logs -n onlinestore job/onlinestore-kafka-provisioning --tail=200 || true
+          fi
+          echo "=== CrashLoopBackOff pod logs (current & previous) ==="
+          for p in $(kubectl get pods -n onlinestore --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' || true); do
+            status=$(kubectl get pod -n onlinestore $p -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
+            if kubectl get pod -n onlinestore $p 2>/dev/null | grep -q CrashLoopBackOff; then
+              echo "--- Logs for $p (current) ---"; kubectl logs -n onlinestore $p --tail=200 || true
+              echo "--- Logs for $p (previous) ---"; kubectl logs -n onlinestore $p --previous --tail=100 || true
+            fi
+          done

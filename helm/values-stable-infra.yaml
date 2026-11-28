@@ -1,0 +1,14 @@
+# Let Bitnami charts use their bundled default image tags
+# Chart versions locked in Chart.lock ensure tag consistency
+# Note: If tags are missing from Docker Hub, CI will add Docker Hub imagePullSecret for auth
+
+postgresql:
+  enabled: true
+
+redis:
+  enabled: true
+
+kafka:
+  enabled: false  # Disabled - using Strimzi operator with KRaft mode instead
+  zookeeper:
+    enabled: false

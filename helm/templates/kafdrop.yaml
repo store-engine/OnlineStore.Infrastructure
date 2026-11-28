@@ -1,0 +1,56 @@
+{{- if .Values.tools.kafdrop.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafdrop-deployment
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    app: kafdrop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafdrop
+  template:
+    metadata:
+      labels:
+        app: kafdrop
+    spec:
+      containers:
+      - name: kafdrop
+        image: "{{ .Values.tools.kafdrop.image.repository }}:{{ if .Values.tools.kafdrop.image.tag }}{{ .Values.tools.kafdrop.image.tag }}{{ else }}{{ if .Values.imageTags }}{{ .Values.imageTags.kafdrop | required "imageTags.kafdrop is required. Please provide image-tags.yaml file or set the tag explicitly." }}{{ else }}{{ required "imageTags section is missing. Please provide image-tags.yaml file with -f image-tags.yaml" "" }}{{ end }}{{ end }}"
+        ports:
+        - containerPort: {{ .Values.tools.kafdrop.port }}
+        env:
+        - name: KAFKA_BROKERCONNECT
+          value: {{ .Values.appKafka.brokers | quote }}
+        - name: JVM_OPTS
+          value: "-Xms32M -Xmx64M"
+        - name: SERVER_SERVLET_CONTEXTPATH
+          value: "/"
+        resources:
+          limits:
+            cpu: 200m
+            memory: 256Mi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafdrop
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "onlinestore.serviceLabels" . | nindent 4 }}
+    app: kafdrop
+spec:
+  type: ClusterIP
+  ports:
+  - port: {{ .Values.tools.kafdrop.port }}
+    targetPort: {{ .Values.tools.kafdrop.port }}
+    protocol: TCP
+    name: http
+  selector:
+    app: kafdrop
+{{- end }}

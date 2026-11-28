@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "onlinestore.fullname" . }}-config
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "onlinestore.labels" . | nindent 4 }}
+data:
+  ASPNETCORE_ENVIRONMENT: {{ .Values.environment | quote }}
+  CORS_ORIGINS: "http://localhost:5000;http://{{ .Values.services.gatewayService.name }}:{{ .Values.services.gatewayService.ports.http }};http://{{ (index .Values.ingress.hosts 0).host }};http://{{ (index .Values.ingress.hosts 1).host }}"
+  POSTGRES_DB: {{ .Values.database.postgres.databases.auth | quote }}
+  POSTGRES_USER: {{ .Values.database.postgres.user | quote }}
+  KAFKA_BROKERS: {{ .Values.appKafka.brokers | quote }}
+  KAFKA_BOOTSTRAP_SERVERS: {{ .Values.appKafka.brokers | quote }}
+  KAFKA_SERVER: {{ .Values.appKafka.brokers | quote }}
+  KAFKA_HOST: {{ .Values.appKafka.host | quote }}
+  KAFKA_PORT: {{ .Values.appKafka.port | quote }}
+  KAFKA_CLIENT_ID: "onlinestore-client"
+  KAFKA_GROUP_ID: "onlinestore-group"
+  KAFKA_AUTO_OFFSET_RESET: "earliest"
+  KAFKA_ENABLE_AUTO_COMMIT: "true"
+  SCHEMA_REGISTRY_URL: "http://{{ .Values.appKafka.host }}:8081"
+  CONSUMER_GROUP: "manager-service"
+  REDIS_HOST: {{ .Values.appRedis.host | quote }}
+  REDIS_PORT: {{ .Values.appRedis.port | quote }}
+  REDIS_SSL: {{ .Values.appRedis.ssl | quote }}
+  NODE_ENV: {{ .Values.environment | quote }}
+  
+  # Application Address
+  APP_ADDRESS: "http://{{ (index .Values.ingress.hosts 0).host }}"
+  
+  # Vite Environment Variables for UI Service
+  VITE_GATEWAY: "http://{{ (index .Values.ingress.hosts 1).host }}/gateway/graphql/"
+
+  # Gateway Service URLs
+  AUTH_SERVICE_URL: "http://{{ .Values.services.authService.name }}:{{ .Values.services.authService.ports.http }}/api/auth-service/graphql/"
+  PRODUCT_SERVICE_URL: "http://{{ .Values.services.productService.name }}:{{ .Values.services.productService.ports.http }}/api/product-service/graphql/"
+  MANAGER_SERVICE_URL: "http://{{ .Values.services.managerService.name }}:{{ .Values.services.managerService.ports.http }}/api/manager-service/graphql/"
+  ORDER_SERVICE_URL: "http://{{ .Values.services.orderService.name }}:{{ .Values.services.orderService.ports.http }}/api/order-service/graphql/"
+  
+  # GRPC Service URLs - Use HTTPS ports for gRPC (HTTP/2)
+  MNG_GRPC_URL: "https://{{ .Values.services.managerService.name }}:{{ .Values.services.managerService.ports.https }}"
+  PRODUCT_GRPC_URL: "https://{{ .Values.services.productService.name }}:{{ .Values.services.productService.ports.https }}"
+  
+  # Protocol separation: HTTP ports for GraphQL (HTTP/1.1), HTTPS ports for gRPC (HTTP/2)
+  ASPNETCORE_HTTP_PROTOCOLS: "Http1AndHttp2"
+  ASPNETCORE_KESTREL_ENDPOINTS_HTTP_PROTOCOLS: "Http1AndHttp2"
+  
+  # Enable HTTP/2 over encrypted connections and allow invalid certificates
+  DOTNET_SYSTEM_NET_HTTP_SOCKETSHTTPHANDLER_HTTP2UNENCRYPTEDSUPPORT: "true"
+  GRPC_HTTPCLIENT_ENABLE_UNENCRYPTED_HTTP2: "true"

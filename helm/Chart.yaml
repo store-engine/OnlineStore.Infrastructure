@@ -1,0 +1,30 @@
+apiVersion: v2
+name: onlinestore
+description: A Helm chart for OnlineStore microservices application
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - onlinestore
+  - microservices
+  - ecommerce
+home: https://github.com/your-org/onlinestore
+sources:
+  - https://github.com/your-org/onlinestore
+maintainers:
+  - name: OnlineStore Team
+    email: team@onlinestore.com
+dependencies:
+  - name: postgresql
+    version: "18.1.9"
+    repository: "oci://registry-1.docker.io/bitnamicharts"
+    condition: postgresql.enabled
+  - name: redis
+    version: "20.1.7"
+    repository: "oci://registry-1.docker.io/bitnamicharts"  
+    condition: redis.enabled
+  # Kafka dependency removed; now provided by Strimzi operator outside this chart
+  # - name: kafka
+  #   version: "30.1.5"
+  #   repository: "oci://registry-1.docker.io/bitnamicharts"
+  #   condition: kafka.enabled

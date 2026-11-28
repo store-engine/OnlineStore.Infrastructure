@@ -1,0 +1,20 @@
+# Image Tags Configuration
+
+imageTags:
+  # Legacy ACR tags are retained as rollback references. New GHCR packages are
+  # rebuilt from source and initially consumed through their latest tag.
+  # authService ACR: "1.0.10"
+  # productService ACR: "1.1.4"
+  # managerService ACR: "1.0.18"
+  # orderService ACR: "1.0.7"
+  # gatewayService ACR: "1.0.5"
+  # uiService ACR: "0.2.6-fix-demo-branch-2"
+  authService: "0.0.1"
+  productService: "0.0.1"
+  managerService: "0.0.1"
+  orderService: "0.0.1"
+  gatewayService: "0.0.1"
+  uiService: "0.0.1"
+  
+  # Tools
+  kafdrop: "latest"
